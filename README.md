@@ -1,58 +1,40 @@
-# Гонка, которую ты докажешь / Kotlin Flow
+# Kotlin Concurrency and Flow
 
-Решения двух заданий в одном Gradle-проекте. Исходный `given` не изменён.
+Two Kotlin coursework exercises on concurrent indexing and a resumable file-import pipeline. The original implementation in `given/` is unchanged.
 
-## Запуск (JDK 25)
+[Original coursework and detailed results (Russian)](README.ru.md) · [Assignment](ASSIGNMENT.md) · [Concurrency decision](docs/adr-001-concurrency.md)
 
-```powershell
-.\gradlew.bat build
-.\gradlew.bat :proof:raceProof -Pkfd.target=given
-.\gradlew.bat :proof:raceProof -Pkfd.target=fixed
-.\gradlew.bat :proof:test --tests lab.proof.ThroughputTest --rerun-tasks --info
+## Build and run
+
+Use JDK 25 and the Gradle wrapper:
+
+```bash
+./gradlew build
+./gradlew :proof:raceProof -Pkfd.target=given
+./gradlew :proof:raceProof -Pkfd.target=fixed
+./gradlew :proof:test --tests lab.proof.ThroughputTest --rerun-tasks --info
 ```
 
-В Linux/macOS вместо `.\gradlew.bat` используется `./gradlew`.
+On Windows, use `gradlew.bat` instead.
 
-## ДЗ 1. Дефект
+## Concurrent indexing
 
-[Стартовый индексатор](https://github.com/nikitosion/coroutines/blob/main/given/src/main/kotlin/lab/given/Indexer.kt): операция `totalLines += lines` состоит из чтения, сложения и записи, но выполняется вне монитора. Ожидается 8 строк и `{kt=2}` для `A.kt` (3) и `B.kt` (5). Возможное чередование: оба потока читают 0, A записывает 3, B записывает 5. Оба обновления карты выполняются последовательно под её монитором; итог — 5 строк вместо 8 при двух файлах. Это объяснение возможного чередования, не фактическая трасса Lincheck.
+The starter indexer updates the total line count outside the monitor, allowing lost updates. The [fixed implementation](fixed/src/main/kotlin/lab/fixed/Indexer.kt) protects both counters and snapshot creation with the same monitor. File-extension calculation remains outside the critical section.
 
-## Исправление
+[RaceProofTest](proof/src/test/kotlin/lab/proof/RaceProofTest.kt) runs the scenario 100 times for each implementation and records the first observed counterexample. Expected violation counts (90–100 for the starter, zero for the fix) are acceptance criteria, not measured Lincheck results.
 
-[Indexer.kt](fixed/src/main/kotlin/lab/fixed/Indexer.kt): единый монитор защищает изменение обоих полей и получение снимка. Каждое обновление целиком предшествует следующему обновлению или снимку. Вычисление расширения остаётся вне критической секции. [ADR](docs/adr-001-concurrency.md).
+A preliminary local benchmark used 200,000 inputs, Kotlin 1.9.0, JDK 21, four visible CPUs, three warm-ups and five timed runs per configuration.
 
-## Проверки
+| Configuration | Median time |
+| --- | ---: |
+| Starter, 8 threads | 22.478 ms |
+| Fixed, 8 threads | 20.562 ms |
+| Fixed, 1 thread | 10.232 ms |
 
-[RaceProofTest](proof/src/test/kotlin/lab/proof/RaceProofTest.kt) запускает один сценарий 100 раз для каждой версии. Первая найденная трасса сохраняется в `proof/build/reports/race-proof/given.txt` и выводится в журнал. Ошибки, не содержащие маркер проверки статистики, пробрасываются. Фактические строки `RACE-PROOF` и трассу необходимо получить после запуска Lincheck в целевом окружении. Для given ожидается 90–100 нарушений, для fixed — 0; это критерии, а не измеренный результат.
+The starter disagreed with the sequential reference in all five timed runs. The fixed version matched the reference in a separate local check. The measurements do not establish a general speedup; contention and uncontrolled container load limit interpretation.
 
-Локальная проверка исправленного индексатора на 200 000 записях совпала с последовательным эталоном. Полный Gradle/Lincheck в JDK 25 ещё не выполнен. Результаты CI доступны во вкладке Actions после публикации. Workflow `race-proof` запускается вручную.
+## Resumable import with Flow
 
-## Замеры
+[Import.kt](fixed/src/main/kotlin/lab/fixed/Import.kt) implements a cold paginated flow with filtering, limits, and progress snapshots in StateFlow. It supports cancellation, resuming from the failed page, and restarting with fresh state.
 
-Предварительный фактический замер выполнен через локальный Kotlin 1.9.0, JDK 21.0.12.1, Linux amd64, AMD EPYC 9V74, JVM видит 4 процессора. Посторонняя нагрузка контейнера не контролировалась. Вход: 200 000 элементов, SEED=42, генерация и проверки вне измеряемого участка. Три прогрева каждой конфигурации, пять измерений в миллисекундах, порядок чередуется.
-
-| Конфигурация | Измерения, мс | Медиана, мс | Разброс, мс |
-| --- | --- | ---: | --- |
-| given/8 | 28.439, 19.775, 22.478, 20.572, 25.556 | 22.478 | 19.775–28.439 |
-| fixed/8 | 20.308, 21.720, 20.932, 17.864, 20.562 | 20.562 | 17.864–21.720 |
-| fixed/1 | 10.036, 10.228, 11.663, 13.007, 10.232 | 10.232 | 10.036–13.007 |
-
-Given расходится с эталоном в 5/5 измерений. Изменение медианы времени: −8.52%. Масштабирование fixed: 10.232 / 20.562 ≈ 0.498; в этой серии восемь потоков медленнее одного из-за конкуренции за монитор, коротких операций и ограничения числа доступных процессоров. Из-за разброса нельзя утверждать, что исправление вообще ускоряет код. Для замера на JDK 25 используйте `ThroughputTest`: отчёт записывается в `proof/build/reports/throughput.txt`.
-
-## ДЗ 2. Kotlin Flow
-
-[Реализация](fixed/src/main/kotlin/lab/fixed/Import.kt), [тесты](proof/src/test/kotlin/lab/proof/ImportTest.kt).
-
-`PageClient.files()` создаёт холодный поток. `FileImport.run()` фильтрует и ограничивает его, использует отдельный индексатор и публикует снимки в `StateFlow`. `resume()` после ошибки начинает со сбойной страницы с оставшимся лимитом; `restart()` создаёт новый импорт. Отмена пробрасывается как CancellationException. Вызывающий код может запустить `run()` в `launch` и вызвать `cancelAndJoin()`.
-
-Результаты локальной проверки (все 10 сценариев прошли при прямом запуске методов тестов с проверяющими утверждениями, без JUnit-раннера):
-
-| Сценарий | Запросы | Статус | Файлы | Строки |
-| --- | --- | --- | ---: | ---: |
-| kt, лимит 3 | [1, 2] | DONE | 3 | 24 |
-| Ожидание страницы 2 | [1, 2] | WORKING | 1 | 12 |
-| Ошибка страницы 2 | [1, 2] | ERROR | 1 | 12 |
-| Отмена | [1, 2] | CANCELLED | 1 | 12 |
-| Продолжить после ошибки | [1, 2, 2] | DONE | 3 | 24 |
-| Начать заново | [1, 2, 1, 2] | DONE | 3 | 24 |
-| java, лимит 3 | [1, 2, 3] | DONE | 0 | 0 |
+[ImportTest.kt](proof/src/test/kotlin/lab/proof/ImportTest.kt) covers the import behavior, including errors and cancellation. Ten scenarios passed when the test methods were invoked directly in the original local check, without the JUnit runner. The full JDK 25 Gradle/Lincheck run was not confirmed in that report.
